@@ -169,6 +169,17 @@ describe('CLI reporters', () => {
     expect(raw).not.toContain('abc123');
   }, 60000);
 
+  it('keeps request headers and bodies, which flows leave unmasked, out of flow reports', async () => {
+    const report = join(dir, 'flow-report.json');
+    const { events } = await cli('flow', `run Smoke --output "${report}"`);
+    const written = JSON.parse(await readFile(report, 'utf8')) as { blocks: { label: string; http?: Record<string, unknown> }[] };
+    const ping = written.blocks.find(block => block.label === 'Ping')!;
+    expect(ping.http?.reqHeaders).toBeUndefined();
+    expect(ping.http?.reqBody).toBeUndefined();
+    // the reporter still receives them, masked
+    expect(events.find(e => e.hook === 'onBlockEnd' && e.event.label === 'Ping')!.event.block.http.reqHeaders).toBeDefined();
+  }, 60000);
+
   it('exits 2 when a reporter cannot be loaded', async () => {
     const { code, output } = await cli('runner', '--reporter ./missing.cjs');
     expect(code).toBe(2);

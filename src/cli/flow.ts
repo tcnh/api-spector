@@ -288,9 +288,15 @@ async function main() {
     const explicit = (args.format as string | undefined)?.toLowerCase();
     const ext = extname(outputPath).toLowerCase();
     const fmt = explicit ?? (ext === '.xml' ? 'junit' : ext === '.html' ? 'html' : 'json');
-    const content = fmt === 'junit' ? buildJunit(flow.name, summary)
-      : fmt === 'html' ? buildFlowHtmlReport(summary, { flow: flow.name, environment: env?.name ?? null })
-      : JSON.stringify(summary, null, 2);
+    // Request headers and bodies are collected for reporters, which get them
+    // masked. Flows execute unmasked, so they stay out of the written report.
+    const reported: FlowRunSummary = {
+      ...summary,
+      blocks: summary.blocks.map(b => (b.http ? { ...b, http: { ...b.http, reqHeaders: undefined, reqBody: undefined } } : b)),
+    };
+    const content = fmt === 'junit' ? buildJunit(flow.name, reported)
+      : fmt === 'html' ? buildFlowHtmlReport(reported, { flow: flow.name, environment: env?.name ?? null })
+      : JSON.stringify(reported, null, 2);
     await writeFile(outputPath, content, 'utf8');
     console.log(color(`  Report written to ${outputPath} (${fmt})`, C.gray));
     console.log('');
