@@ -23,6 +23,8 @@ import { runScript, evaluateExpression } from '../main/script-runner';
 import { resolveInheritedAuthAndHeaders, authIsConfigured } from '../shared/request-collection';
 import { selectEnvironment } from '../shared/environments';
 import { runFlow, type FlowEngineDeps, type FlowRunEvent, type FlowRunSummary } from '../shared/flow-engine';
+import { createRedactor, secretValues, DEFAULT_PII_PATTERNS } from '../main/redact';
+import { setupReporters, createFlowReporting, type ReporterHub } from '../main/reporters';
 import { buildFlowHtmlReport } from '../shared/flow-report';
 import { normalizeFlow, BLOCK_SPECS } from '../shared/flow-blocks';
 import {
@@ -55,20 +57,24 @@ function escapeXml(s: string): string {
 
 // Main
 
+// Set once the run has started, so a fatal error can still close it for the reporters.
+let activeReporters: ReporterHub | undefined;
+
 async function main() {
   const argv = process.argv.slice(2);
   const positionals: string[] = [];
   for (const a of argv) { if (a.startsWith('--')) break; positionals.push(a); }
   const sub = positionals[0];
   const name = positionals[1];
-  const args = parseArgs(argv);
+  const args = parseArgs(argv, ['reporter', 'reporter-option']);
 
   if (args.help || !sub || (sub !== 'run' && sub !== 'list')) {
     console.log(
       '\nUsage:\n' +
       '  api-spector flow list --workspace <path>\n' +
       '  api-spector flow run <name> --workspace <path> [--environment <name>]\n' +
-      '                               [--output <path>] [--format json|junit] [--verbose]\n',
+      '                               [--output <path>] [--format json|junit] [--verbose]\n' +
+      '                               [--reporter <module|path>] [--reporter-option "key=value"]\n',
     );
     process.exit(args.help ? 0 : 1);
   }
@@ -122,9 +128,17 @@ async function main() {
   const env = selectEnvironment(workspace, environments, envName);
   const verbose = Boolean(args.verbose);
 
-  const version = typeof __APP_VERSION__ === 'string' && __APP_VERSION__ ? `v${__APP_VERSION__}` : '';
+  const version = typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '';
+  let reporters: ReporterHub;
+  try {
+    reporters = await setupReporters(args, wsDir, version);
+  } catch (err) {
+    console.error(color(`Error: ${err instanceof Error ? err.message : String(err)}`, C.red));
+    process.exit(2);
+  }
+
   console.log('');
-  console.log(color('  API Flow Runner' + (version ? ` ${version}` : ''), C.bold, C.white));
+  console.log(color('  API Flow Runner' + (version ? ` v${version}` : ''), C.bold, C.white));
   console.log(color(`  Flow:        ${flow.name}`, C.gray));
   console.log(color(`  Workspace:   ${wsPath}`, C.gray));
   console.log(color(`  Environment: ${env?.name ?? '(none)'}`, C.gray));
@@ -135,6 +149,14 @@ async function main() {
   const dispatcher = await buildDispatcher(workspace.settings?.proxy, workspace.settings?.tls);
   const piiMaskPatterns = workspace.settings?.piiMaskPatterns ?? [];
   const colById = new Map<string, Collection>(collections.map(c => [c.id, c]));
+
+  // Flows execute on unmasked data; everything is masked on its way to a reporter.
+  const redactor = createRedactor(secretValues(env, envVars), workspace.settings?.piiMaskPatterns ?? DEFAULT_PII_PATTERNS);
+  const reporting = createFlowReporting(reporters, redactor);
+  const reportScriptOutput = (phase: 'pre' | 'post' | 'flow', lines: string[] = [], error?: string): void => {
+    if (!lines.length && !error) return;
+    void reporters.emit('onScriptOutput', { phase, lines: lines.map(redactor.text), error: error && redactor.text(error) });
+  };
 
   const printEvent = (evt: FlowRunEvent) => {
     const spec = BLOCK_SPECS[evt.blockType];
@@ -181,6 +203,7 @@ async function main() {
           envVars: input.envVars, globals: input.globals, localVars: input.localVars,
           // Flows chain on the real response body, not the PII-masked report copy.
           dispatcher, piiMaskPatterns: [], proxy: workspace.settings?.proxy, tls: workspace.settings?.tls,
+          onScriptOutput: reportScriptOutput,
         });
       const rr = result.receivedResponse;
       const response = rr
@@ -190,28 +213,48 @@ async function main() {
         envVars: updatedEnvVars, collectionVars: updatedCollectionVars, globals: updatedGlobals, localVars: updatedLocalVars,
         response, status: result.status, httpStatus: result.httpStatus, durationMs: result.durationMs,
         error: result.error, testResults: result.testResults, name: result.name, method: result.method, resolvedUrl: result.resolvedUrl,
+        sentRequest: {
+          method: result.method,
+          url: result.resolvedUrl,
+          headers: result.sentRequest?.headers ?? {},
+          body: result.sentRequest?.body,
+        },
       };
     },
     runScript: async (code, input) => {
       const out = await runScript(code, { envVars: input.envVars, collectionVars: input.collectionVars, globals: input.globals, localVars: input.localVars, response: input.response ?? undefined, piiMaskPatterns, data: input.data });
       if (verbose && out.consoleOutput?.length) for (const line of out.consoleOutput) console.log(color(`     ${line}`, C.gray));
+      reportScriptOutput('flow', out.consoleOutput, out.error);
       return { envVars: out.updatedEnvVars, collectionVars: out.updatedCollectionVars, globals: out.updatedGlobals, localVars: out.updatedLocalVars, testResults: out.testResults, consoleOutput: out.consoleOutput, error: out.error };
     },
     evalExpression: async (code, input) => {
       const out = await evaluateExpression(code, { envVars: input.envVars, collectionVars: input.collectionVars, globals: input.globals, localVars: input.localVars, response: input.response ?? undefined, piiMaskPatterns, data: input.data });
+      // Errors are expected here: log/display fall back to plain interpolation.
+      reportScriptOutput('flow', out.consoleOutput);
       return { envVars: out.updatedEnvVars, collectionVars: out.updatedCollectionVars, globals: out.updatedGlobals, localVars: out.updatedLocalVars, value: out.value, consoleOutput: out.consoleOutput, error: out.error };
     },
     resolveFlow: (flowId) => flows.find(f => f.id === flowId) ?? null,
     sleep: (ms) => new Promise(resolve => setTimeout(resolve, ms)),
     interpolate: (str, vars) => interpolate(str, vars),
-    onEvent: printEvent,
+    onEvent: evt => {
+      printEvent(evt);
+      reporting.handle(evt);
+    },
   };
+
+  activeReporters = reporters;
+  await reporters.emit('onRunStart', {
+    type: 'flow', flowName: flow.name, workspacePath: wsPath, environment: env?.name ?? null,
+    startedAt: new Date().toISOString(),
+  });
 
   let summary: FlowRunSummary;
   try {
     summary = await runFlow(flow, deps, { envVars, globals });
   } catch (err) {
-    console.error(color(`\n  Flow aborted: ${err instanceof Error ? err.message : String(err)}`, C.red));
+    const message = err instanceof Error ? err.message : String(err);
+    console.error(color(`\n  Flow aborted: ${message}`, C.red));
+    await reporters.emit('onRunEnd', { endedAt: new Date().toISOString(), error: redactor.text(message) });
     process.exit(1);
   }
 
@@ -245,18 +288,34 @@ async function main() {
     const explicit = (args.format as string | undefined)?.toLowerCase();
     const ext = extname(outputPath).toLowerCase();
     const fmt = explicit ?? (ext === '.xml' ? 'junit' : ext === '.html' ? 'html' : 'json');
-    const content = fmt === 'junit' ? buildJunit(flow.name, summary)
-      : fmt === 'html' ? buildFlowHtmlReport(summary, { flow: flow.name, environment: env?.name ?? null })
-      : JSON.stringify(summary, null, 2);
+    // Request headers and bodies are collected for reporters, which get them
+    // masked. Flows execute unmasked, so they stay out of the written report.
+    const reported: FlowRunSummary = {
+      ...summary,
+      blocks: summary.blocks.map(b => (b.http ? { ...b, http: { ...b.http, reqHeaders: undefined, reqBody: undefined } } : b)),
+    };
+    const content = fmt === 'junit' ? buildJunit(flow.name, reported)
+      : fmt === 'html' ? buildFlowHtmlReport(reported, { flow: flow.name, environment: env?.name ?? null })
+      : JSON.stringify(reported, null, 2);
     await writeFile(outputPath, content, 'utf8');
     console.log(color(`  Report written to ${outputPath} (${fmt})`, C.gray));
     console.log('');
   }
 
+  await reporters.emit('onRunEnd', {
+    endedAt: new Date().toISOString(),
+    summary: {
+      total: summary.total, passed: summary.passed, failed: summary.failed, errors: summary.errors,
+      skipped: summary.blocks.filter(b => b.status === 'skipped').length,
+      durationMs: summary.durationMs,
+    },
+  });
+
   process.exit(summary.failed + summary.errors > 0 ? 1 : 0);
 }
 
-main().catch(err => {
+main().catch(async err => {
   console.error(err);
+  await activeReporters?.emit('onRunEnd', { endedAt: new Date().toISOString(), error: String(err?.message ?? err) });
   process.exit(1);
 });

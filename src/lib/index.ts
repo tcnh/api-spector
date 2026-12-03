@@ -75,6 +75,23 @@ export type {
 } from '../shared/flow-engine';
 export { normalizeFlow, BLOCK_SPECS } from '../shared/flow-blocks';
 
+// Custom reporters for the `run` and `flow run` CLI commands (`--reporter`).
+export type {
+  Reporter,
+  ReporterFactory,
+  ReporterContext,
+  RunStartEvent,
+  CollectionEvent,
+  RequestStartEvent,
+  RequestEndEvent,
+  BlockStartEvent,
+  BlockEndEvent,
+  ScriptOutputEvent,
+  ReporterRunSummary,
+  RunEndEvent,
+  RunRequestResult,
+} from '../shared/types';
+
 // Shared types
 export type {
   MockServer,
