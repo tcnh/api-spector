@@ -12,7 +12,7 @@ import { resolve, extname } from 'node:path';
 declare const __APP_VERSION__: string;
 import type {
   Workspace,
-  RunRequestResult, RunSummary,
+  RunRequestResult, RunSummary, RunnerItem,
 } from '../shared/types';
 import { buildEnvVars } from '../main/interpolation';
 import { setSecretsConfig } from '../main/secrets';
@@ -21,10 +21,10 @@ import {
   buildDispatcher,
   executeRunnerRequest,
   HookSkipTracker,
-  maskHeaders,
-  maskPii,
   type RunnerExecResult,
 } from '../main/request-exec';
+import { createRedactor, secretValues, DEFAULT_PII_PATTERNS } from '../main/redact';
+import { setupReporters, describeRequest, type ReporterHub } from '../main/reporters';
 import { readLibraryFiles, resolveRequestLibraries } from '../main/library-files';
 import { buildJsonReport, buildJUnitReport, buildHtmlReport, buildSarifReport } from '../shared/report';
 import { buildRunPlan, expandFolderDataSets, expandRunPlanWithData, resolveInheritedAuthAndHeaders, authIsConfigured } from '../shared/request-collection';
@@ -65,10 +65,13 @@ function printResult(r: RunRequestResult, verbose: boolean) {
 
 // Main
 
+// Set once the run has started, so a fatal error can still close it for the reporters.
+let activeReporters: ReporterHub | undefined;
+
 async function main() {
-  // `--ask`, `--var`, `--env-var` and `--global-var` may be given more than
-  // once, so collect them as arrays.
-  const args = parseArgs(process.argv.slice(2), ['ask', 'var', 'env-var', 'global-var']);
+  // `--ask`, `--var`, `--env-var`, `--global-var` and the reporter flags may be
+  // given more than once, so collect them as arrays.
+  const args = parseArgs(process.argv.slice(2), ['ask', 'var', 'env-var', 'global-var', 'reporter', 'reporter-option']);
 
   if (args.help) {
     console.log(
@@ -76,7 +79,8 @@ async function main() {
       '                  [--collection <name>] [--var "key=value"]\n' +
       '                  [--env-var "key=value"] [--global-var "key=value"]\n' +
       '                  [--output <path>] [--format json|junit|html|sarif]\n' +
-      '                  [--ask "Message=value"] [--concurrency <n>] [--verbose] [--bail]\n\n' +
+      '                  [--ask "Message=value"] [--concurrency <n>] [--verbose] [--bail]\n' +
+      '                  [--reporter <module|path>] [--reporter-option "key=value"]\n\n' +
       '  --var "key=value"      Override a variable for this run (repeatable). Sits at\n' +
       '                         the CLI tier: above environment/collection/folder/\n' +
       '                         request values, below data-row and script-set values.\n' +
@@ -88,7 +92,10 @@ async function main() {
       '                         (repeatable). Requests whose ask variables are not\n' +
       '                         supplied are skipped.\n' +
       '  --concurrency <n>      Run n requests at a time (default 1 = sequential).\n' +
-      '                         Hooks run as barriers; best for independent requests.\n'
+      '                         Hooks run as barriers; best for independent requests.\n' +
+      '  --reporter <module>    Report the run live through a custom reporter, given as\n' +
+      '                         a package name or file path (repeatable).\n' +
+      '  --reporter-option "key=value"  Option handed to the reporters (repeatable).\n'
     );
     process.exit(0);
   }
@@ -136,6 +143,15 @@ async function main() {
   });
   const environments = await loadEnvironments(workspace, wsDir);
 
+  const version = typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '';
+  let reporters: ReporterHub;
+  try {
+    reporters = await setupReporters(args, wsDir, version);
+  } catch (err) {
+    console.error(color(`Error: ${err instanceof Error ? err.message : String(err)}`, C.red));
+    process.exit(2);
+  }
+
   // Reusable TypeScript libraries (lib/) for sp.require(), read once from disk.
   const libContents = await readLibraryFiles(wsDir);
 
@@ -150,9 +166,8 @@ async function main() {
   }
 
   // Print header with the package version so CI logs show which API Spector ran.
-  const version = typeof __APP_VERSION__ === 'string' && __APP_VERSION__ ? `v${__APP_VERSION__}` : '';
   console.log('');
-  console.log(color('  API Test Runner' + (version ? ` ${version}` : ''), C.bold, C.white));
+  console.log(color('  API Test Runner' + (version ? ` v${version}` : ''), C.bold, C.white));
   console.log(color(`  Workspace:   ${wsPath}`, C.gray));
   console.log(color(`  Environment: ${env?.name ?? '(none)'}`, C.gray));
   if (filterTags.length) console.log(color(`  Tags:        ${filterTags.join(', ')}`, C.gray));
@@ -196,40 +211,10 @@ async function main() {
 
   // Collect resolved secret values so we can redact them from reports
   const envVarsSnapshot    = await buildEnvVars(env);
-  const secretValuesToMask = (env?.variables ?? [])
-    .filter(v => (v.secret || v.secretRef) && v.enabled)
-    .map(v => envVarsSnapshot[v.key])
-    .filter((v): v is string => typeof v === 'string' && v.length > 0);
-
-  function redact(s: string): string {
-    let out = s;
-    for (const secret of secretValuesToMask) out = out.split(secret).join('***');
-    return out;
-  }
-
-  // Pattern-based PII redaction on both sent and received traffic. Defaults
-  // mirror WorkspaceSettingsModal so an unconfigured workspace still masks.
+  // Pattern-based PII redaction on both sent and received traffic.
   // maskHeaders always redacts authorization/cookie; the defaults cover bodies.
-  const DEFAULT_PII_PATTERNS = ['authorization', 'password', 'token', 'secret', 'api-key', 'x-api-key'];
   const piiPatterns = workspace.settings?.piiMaskPatterns ?? DEFAULT_PII_PATTERNS;
-
-  function maskResult(r: RunRequestResult): RunRequestResult {
-    return {
-      ...r,
-      sentRequest: r.sentRequest ? {
-        headers: Object.fromEntries(
-          Object.entries(maskHeaders(r.sentRequest.headers, piiPatterns))
-            .map(([k, v]) => [k, redact(v)]),
-        ),
-        body: r.sentRequest.body != null ? redact(maskPii(r.sentRequest.body, piiPatterns)) : undefined,
-      } : undefined,
-      receivedResponse: r.receivedResponse ? {
-        ...r.receivedResponse,
-        headers: maskHeaders(r.receivedResponse.headers, piiPatterns),
-        body:    redact(maskPii(r.receivedResponse.body, piiPatterns)),
-      } : undefined,
-    };
-  }
+  const redactor = createRedactor(secretValues(env, envVarsSnapshot), piiPatterns);
 
   const summary: RunSummary = { total: 0, passed: 0, failed: 0, errors: 0, skipped: 0, durationMs: 0 };
   const allResults: RunRequestResult[] = [];
@@ -237,12 +222,35 @@ async function main() {
   const timestamp = new Date().toISOString();
   let firstColName: string | undefined;
 
+  // Custom reporter events. Each execution gets its own id: parallel runs and
+  // data-driven iterations repeat request ids.
+  let executions = 0;
+  const reportStart = (item: RunnerItem) => {
+    const event = describeRequest(item, `request-${++executions}`, redactor);
+    return { event, delivered: reporters.emit('onRequestStart', event) };
+  };
+  const reportEnd = (started: ReturnType<typeof reportStart>, result: RunRequestResult) =>
+    reporters.emit('onRequestEnd', {
+      ...started.event, endedAt: new Date().toISOString(), result: redactor.forReporter(result),
+    });
+  const reportScriptOutput = (executionId: string, phase: 'pre' | 'post', lines: string[], error?: string) => {
+    if (!lines.length && !error) return;
+    void reporters.emit('onScriptOutput', {
+      executionId, phase, lines: lines.map(redactor.text), error: error && redactor.text(error),
+    });
+  };
+
+  activeReporters = reporters;
+  await reporters.emit('onRunStart', {
+    type: 'collection', workspacePath: wsPath, environment: env?.name ?? null, startedAt: timestamp,
+  });
+
   for (const col of collections) {
     if (colName && col.name.toLowerCase() !== colName.toLowerCase()) continue;
     if (col.disabled) {
       // Excluded from the run but recorded, so it shows in the console and report.
       console.log(color(`  ┌ ${col.name}  (disabled)`, C.gray));
-      allResults.push({
+      const disabled: RunRequestResult = {
         requestId:   col.id,
         name:        col.name,
         method:      '',
@@ -250,7 +258,16 @@ async function main() {
         status:      'skipped',
         error:       'Collection disabled',
         scopePath:   [],
-      });
+      };
+      allResults.push(disabled);
+      const event = {
+        executionId: `request-${++executions}`, requestId: col.id, name: col.name, method: '', url: '',
+        tags: [], collection: col.name, scopePath: [], startedAt: new Date().toISOString(),
+      };
+      void reporters.emit('onCollectionStart', { collectionId: col.id, name: col.name });
+      void reporters.emit('onRequestStart', event);
+      void reporters.emit('onRequestEnd', { ...event, endedAt: event.startedAt, result: disabled });
+      await reporters.emit('onCollectionEnd', { collectionId: col.id, name: col.name });
       summary.total++;
       summary.skipped++;
       continue;
@@ -308,6 +325,7 @@ async function main() {
     };
 
     console.log(color(`  ┌ ${col.name}`, C.bold, C.white));
+    await reporters.emit('onCollectionStart', { collectionId: col.id, name: col.name });
 
     const workspaceTls = workspace.settings?.tls;
     const effectiveTls = col.tls
@@ -342,7 +360,7 @@ async function main() {
     const dispatcher = await buildDispatcher(undefined, effectiveTls);
 
     // Print pre/post script output live in verbose mode.
-    const onScriptOutput = (phase: 'pre' | 'post', lines: string[], error?: string): void => {
+    const printScriptOutput = (phase: 'pre' | 'post', lines: string[], error?: string): void => {
       if (verbose && lines.length) lines.forEach(l => console.log(color(`    [${phase}] ${l}`, C.gray)));
       if (phase === 'pre' && error) console.error(color(`    [pre-script error] ${error}`, C.red));
     };
@@ -355,6 +373,9 @@ async function main() {
       // Ask vars ({{@Message}}) not supplied via --ask: skip rather than send blank.
       const itemAsks = askVarsInRequest(item.request);
       const missingAsks = itemAsks.length ? missingAskMessages(itemAsks, askAnswers) : [];
+
+      const started = reportStart(item);
+      await started.delivered;
 
       let result: RunRequestResult;
       if (skipReason) {
@@ -404,7 +425,10 @@ async function main() {
           dispatcher,
           piiMaskPatterns: piiPatterns,
           tls: effectiveTls,
-          onScriptOutput,
+          onScriptOutput: (phase, lines, error) => {
+            printScriptOutput(phase, lines, error);
+            reportScriptOutput(started.event.executionId, phase, lines, error);
+          },
           expectStatus: item.expectStatus,
           owaspTag: item.owaspTag,
         });
@@ -427,6 +451,8 @@ async function main() {
 
         skipTracker.recordResult(item, result.status);
       }
+
+      await reportEnd(started, result);
 
       // Print a folder heading whenever the scope changes
       const scopeKey = (item.scopePath ?? []).join(' / ');
@@ -464,8 +490,13 @@ async function main() {
         const skipReason = skipTracker.shouldSkip(item);
         const itemAsks = askVarsInRequest(item.request);
         const missingAsks = itemAsks.length ? missingAskMessages(itemAsks, askAnswers) : [];
-        if (skipReason) { resultsByIndex[i] = preResult(item, 'failed', skipReason); return; }
-        if (missingAsks.length) { resultsByIndex[i] = preResult(item, 'skipped', `Ask variable(s) not provided: ${missingAsks.join(', ')}`); return; }
+        const started = reportStart(item);
+        const finish = async (result: RunRequestResult): Promise<void> => {
+          resultsByIndex[i] = result;
+          await reportEnd(started, result);
+        };
+        if (skipReason) return finish(preResult(item, 'failed', skipReason));
+        if (missingAsks.length) return finish(preResult(item, 'skipped', `Ask variable(s) not provided: ${missingAsks.join(', ')}`));
         try {
           const colInput    = { ...item.collectionVars, ...runCollectionVars, ...resolveAskValues(itemAsks, askAnswers) };
           const folderInput = { ...(item.folderVars ?? {}), ...(item.folderId ? runFolderVars[item.folderId] ?? {} : {}) };
@@ -478,6 +509,7 @@ async function main() {
             inheritedPreScripts: item.inheritedPreScripts,
             inheritedPostScripts: item.inheritedPostScripts,
             dispatcher, piiMaskPatterns: piiPatterns, tls: effectiveTls,
+            onScriptOutput: (phase, lines, error) => reportScriptOutput(started.event.executionId, phase, lines, error),
             expectStatus: item.expectStatus, owaspTag: item.owaspTag,
           });
           trackCliOverrides(out, { col: colInput, env: runEnvVars, globals: runGlobals, folder: folderInput, local: localInput });
@@ -490,10 +522,10 @@ async function main() {
           result.isHook = item.isHook; result.hookType = item.hookType; result.scopeId = item.scopeId;
           result.collection = item.collection; result.scopePath = item.scopePath; result.iterationLabel = item.iterationLabel;
           skipTracker.recordResult(item, result.status);
-          resultsByIndex[i] = result;
+          await finish(result);
         } catch (e) {
-          resultsByIndex[i] = preResult(item, 'error', e instanceof Error ? e.message : String(e));
           skipTracker.recordResult(item, 'error');
+          await finish(preResult(item, 'error', e instanceof Error ? e.message : String(e)));
         }
       };
       await runPlanConcurrent(concurrency, items, it => Boolean(it.isHook), runItem);
@@ -515,6 +547,7 @@ async function main() {
       }
     }
 
+    await reporters.emit('onCollectionEnd', { collectionId: col.id, name: col.name });
     console.log('');
     if (bailed) break;
   }
@@ -533,7 +566,7 @@ async function main() {
   // Write report file if --output was given
   if (outputPath) {
     const meta = { workspace: wsPath, environment: env?.name ?? null, collection: firstColName, timestamp };
-    const maskedResults = allResults.map(maskResult);
+    const maskedResults = allResults.map(redactor.traffic);
     const report = outputFormat === 'junit' ? buildJUnitReport(maskedResults, summary, meta)
                  : outputFormat === 'html'  ? buildHtmlReport(maskedResults, summary, meta)
                  : outputFormat === 'sarif' ? buildSarifReport(maskedResults, summary, meta)
@@ -542,10 +575,13 @@ async function main() {
     console.log(color(`  Report written: ${outputPath} (${outputFormat})\n`, C.gray));
   }
 
+  await reporters.emit('onRunEnd', { endedAt: new Date().toISOString(), summary });
+
   process.exit(summary.failed + summary.errors > 0 ? 1 : 0);
 }
 
-main().catch(err => {
+main().catch(async err => {
   console.error(color(`Fatal: ${err.message}`, C.red));
+  await activeReporters?.emit('onRunEnd', { endedAt: new Date().toISOString(), error: String(err.message) });
   process.exit(2);
 });

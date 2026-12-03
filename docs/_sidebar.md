@@ -22,6 +22,7 @@
 - **CLI**
   - [Run Tests](cli/run.md)
   - [Flows](cli/flows.md)
+  - [Custom Reporters](cli/reporters.md)
   - [Mock Servers](cli/mock.md)
   - [Contract Testing](cli/contract-testing.md)
   - [Test Coverage](reference/coverage.md)

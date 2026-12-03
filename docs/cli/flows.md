@@ -18,6 +18,8 @@ api-spector flow run <name> --workspace ./my-workspace.spector [options]
 | `--output <path>` | Write a report to a file (`.json`, `.xml`, or `.html`) |
 | `--format json\|junit\|html` | Report format; inferred from the `--output` extension if omitted |
 | `--verbose` | Print each block's script output, assertion detail, and the final variables |
+| `--reporter <module>` | Report the run live through a [custom reporter](reporters.md) (repeatable) |
+| `--reporter-option "key=value"` | Option handed to the reporters (repeatable) |
 | `--help` | Show usage |
 
 The flow name is matched case-insensitively. Exit code is **non-zero** when any block failed or errored, so it gates a pipeline.
