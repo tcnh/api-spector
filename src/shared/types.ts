@@ -19,3 +19,4 @@ export * from './types/git';
 export * from './types/soap-wsdl';
 export * from './types/ai';
 export * from './types/perf';
+export * from './types/reporter';
