@@ -85,6 +85,8 @@ export interface FlowRunEvent {
   atMs?: number
   /** Merged variable snapshot after the block ran (for the live Variables panel). */
   vars?: Record<string, string>
+  /** On 'block-result': the full record added to the run summary. */
+  record?: FlowBlockRunRecord
 }
 
 export interface FlowBlockRunRecord {
@@ -243,6 +245,7 @@ export async function runFlow(
       testResults: extra.testResults,
       iteration: extra.iteration,
       vars: mergedVars(),
+      record: rec,
     });
   };
 
@@ -298,7 +301,7 @@ export async function runFlow(
 
         case 'delay': {
           const ms = Math.max(0, cfg.delayMs ?? 0);
-          deps.onEvent?.({ kind: 'block-start', blockId: block.id, blockType: block.type, status: 'running', iteration });
+          deps.onEvent?.({ kind: 'block-start', blockId: block.id, blockType: block.type, label, status: 'running', iteration });
           const t0 = Date.now();
           await deps.sleep(ms);
           record(block, 'done', { iteration, durationMs: Date.now() - t0 });
@@ -306,7 +309,7 @@ export async function runFlow(
         }
 
         case 'evaluate': {
-          deps.onEvent?.({ kind: 'block-start', blockId: block.id, blockType: block.type, status: 'running', iteration });
+          deps.onEvent?.({ kind: 'block-start', blockId: block.id, blockType: block.type, label, status: 'running', iteration });
           const r = await deps.runScript(cfg.script ?? '', scriptInput());
           applyScopes(r);
           record(block, r.error ? 'error' : 'done', { iteration, error: r.error, testResults: r.testResults });
@@ -314,7 +317,7 @@ export async function runFlow(
         }
 
         case 'validate': {
-          deps.onEvent?.({ kind: 'block-start', blockId: block.id, blockType: block.type, status: 'running', iteration });
+          deps.onEvent?.({ kind: 'block-start', blockId: block.id, blockType: block.type, label, status: 'running', iteration });
           const r = await deps.runScript(cfg.script ?? '', scriptInput());
           applyScopes(r);
           const failed = Boolean(r.error) || (r.testResults ?? []).some(t => !t.passed);
@@ -359,7 +362,7 @@ export async function runFlow(
 
         case 'request': {
           if (!cfg.ref) { record(block, 'error', { iteration, error: 'No request selected' }); return ['fail']; }
-          deps.onEvent?.({ kind: 'block-start', blockId: block.id, blockType: block.type, status: 'running', iteration });
+          deps.onEvent?.({ kind: 'block-start', blockId: block.id, blockType: block.type, label, status: 'running', iteration });
           const r = await deps.runRequest(cfg.ref, scriptInput());
           if (!r) { record(block, 'error', { iteration, error: 'Linked request not found' }); return ['fail']; }
           applyScopes(r);
@@ -394,7 +397,7 @@ export async function runFlow(
             .map(e => nodeById.get(e.target))
             .filter((n): n is FlowBlock => !!n && n.type === 'request' && !!n.config?.ref);
           emitEdges(block.id, block.type, branchEdges.map(e => e.id));
-          deps.onEvent?.({ kind: 'block-start', blockId: block.id, blockType: block.type, status: 'running', iteration });
+          deps.onEvent?.({ kind: 'block-start', blockId: block.id, blockType: block.type, label, status: 'running', iteration });
 
           const copies = Math.max(1, Math.min(50, Math.floor(cfg.copies ?? 1)));
           const input = scriptInput();
@@ -403,7 +406,7 @@ export async function runFlow(
             for (let i = 0; i < copies; i++) dispatches.push({ node, ref: node.config!.ref! });
           }
           for (const node of targets) {
-            deps.onEvent?.({ kind: 'block-start', blockId: node.id, blockType: 'request', status: 'running', iteration });
+            deps.onEvent?.({ kind: 'block-start', blockId: node.id, blockType: 'request', label: node.label || BLOCK_SPECS[node.type].label, status: 'running', iteration });
           }
 
           const results = await Promise.all(dispatches.map(async ({ node, ref }) => {
@@ -449,7 +452,7 @@ export async function runFlow(
           const sub = cfg.flowId ? deps.resolveFlow(cfg.flowId) : null;
           if (!sub) { record(block, 'error', { iteration, error: 'Linked flow not found' }); return ['out']; }
           if (stack.includes(sub.id)) { record(block, 'error', { iteration, error: 'Recursive sub-flow blocked' }); return ['out']; }
-          deps.onEvent?.({ kind: 'block-start', blockId: block.id, blockType: block.type, status: 'running', iteration });
+          deps.onEvent?.({ kind: 'block-start', blockId: block.id, blockType: block.type, label, status: 'running', iteration });
           await runOne(sub, [...stack, sub.id]);
           record(block, 'done', { iteration });
           return ['out'];

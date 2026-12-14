@@ -24,6 +24,8 @@ api-spector run --workspace ./my-workspace.spector
 | `--format json\|junit\|html\|sarif` | Report format; inferred from `--output` extension if omitted |
 | `--concurrency <n>` | Run n requests at a time (default 1 = sequential) |
 | `--verbose` | Print per-request console output and individual test results |
+| `--reporter <module>` | Report the run live through a [custom reporter](reporters.md) (repeatable) |
+| `--reporter-option "key=value"` | Option handed to the reporters (repeatable) |
 | `--bail` | Stop after the first failed or errored request |
 | `--help` | Show usage |
 
